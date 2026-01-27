@@ -12,6 +12,7 @@
 **Target Front Runners/Pilots:** FR4 - **Greece** (Greek pilot)
 
 **Architecture Diagram:**
+![Model](methodology.png)
 
 ## **Functional Requirements**
 
