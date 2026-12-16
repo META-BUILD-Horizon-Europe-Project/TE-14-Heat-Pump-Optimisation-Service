@@ -1,0 +1,30 @@
+{
+  "p_base": 0.09551285189370282,
+  "k_emit": 0.039449164190098834,
+  "n_emit": 1.2,
+  "eta": 0.45,
+  "dt_hx": 2.5,
+  "cap0": 0.14896773695860924,
+  "cap1": 0.1624474107995472,
+  "softmin_k": 25.0,
+  "hc_intercept": 36.850434580826,
+  "hc_slope": -0.337203046894513,
+  "metadata": {
+    "heatpump_id": 3,
+    "meter_id": 8,
+    "method": "HP3 single-site and paired hierarchical Student-t MAP with Laplace intervals",
+    "train_period": [
+      "2025-10-01",
+      "2026-10-01"
+    ],
+    "end_exclusive": true,
+    "test_metrics": {
+      "mae": 0.05597953224861655,
+      "rmse": 0.09201567344662985,
+      "r2": 0.472512443009273,
+      "mean_bias_kw": -0.014593693930755295
+    },
+    "note": "Offline continuous model. Validate thermal integration before activation."
+  },
+  "compressor": null
+}

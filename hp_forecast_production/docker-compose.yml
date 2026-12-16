@@ -1,0 +1,29 @@
+services:
+  api:
+    build: .
+    image: hp-optimisation:mpc-local
+    container_name: hp_forecast_api
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+    restart: unless-stopped
+
+
+  mpc-worker:
+    image: hp-optimisation:mpc-local
+    command: ["python", "-m", "src.mpc_worker"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from pathlib import Path; import time,sys; sys.exit(0 if any(0 <= time.time()-p.stat().st_mtime < 1200 for p in Path('/app/data/mpc').glob('hp*.json')) else 1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 90s
+      retries: 3
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped

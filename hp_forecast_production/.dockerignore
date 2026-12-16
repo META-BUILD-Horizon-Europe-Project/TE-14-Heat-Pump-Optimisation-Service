@@ -1,0 +1,13 @@
+*
+!requirements.txt
+!src/
+!src/**
+!scripts/
+!scripts/**
+!data/
+data/*
+!data/calibration/
+data/calibration/*
+!data/calibration/dispatch.json
+!data/calibration/baseline_hp*.pt
+**/__pycache__/

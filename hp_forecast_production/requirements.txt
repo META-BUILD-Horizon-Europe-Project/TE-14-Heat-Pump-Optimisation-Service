@@ -1,0 +1,47 @@
+# Core dependencies
+numpy>=1.24.0
+pandas>=2.0.0
+torch>=2.0.0
+requests>=2.31.0
+python-dotenv>=1.0.0
+
+# Mamba model (install separately if needed)
+# mamba-ssm>=1.0.0  # May require specific CUDA setup
+
+# API and web
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+pydantic>=2.0.0
+pydantic-settings>=2.0.0
+
+# Optimization
+scipy>=1.11.0
+scikit-learn>=1.3.0
+
+# Database
+sqlalchemy>=2.0.0
+psycopg2-binary>=2.9.0  # PostgreSQL
+pymongo>=4.5.0  # MongoDB
+
+# Monitoring and logging
+prometheus-client>=0.18.0
+structlog>=23.1.0
+
+# Development and testing
+pytest>=7.4.0
+pytest-cov>=4.1.0
+pytest-asyncio>=0.21.0
+black>=23.9.0
+flake8>=6.1.0
+mypy>=1.5.0
+
+# Visualization (for analysis)
+matplotlib>=3.7.0
+plotly>=5.17.0
+
+# Utils
+python-multipart>=0.0.6
+aiofiles>=23.2.0
+
+# Offline HEnEx market replay
+openpyxl>=3.1.0

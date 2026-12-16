@@ -1,0 +1,43 @@
+{
+  "p_base": 0.5719804307667993,
+  "k_emit": 0.07629903232843831,
+  "n_emit": 1.2,
+  "eta": 0.45,
+  "dt_hx": 2.5,
+  "cap0": 0.22898968740274983,
+  "cap1": 0.3299846888245145,
+  "softmin_k": 25.0,
+  "hc_intercept": 37.06575879529924,
+  "hc_slope": -0.3370110984127373,
+  "metadata": {
+    "calibrated_at": "2026-12-16T15:22:34",
+    "train_period": [
+      "2025-10-01 00:00:00",
+      "2026-12-16 14:15:00"
+    ],
+    "test_period": null,
+    "train_metrics": {
+      "n": 12610,
+      "r2": 0.317185928302415,
+      "mae_kw": 0.1378854987609252,
+      "rmse_kw": 0.20084438434760984
+    },
+    "test_metrics": null,
+    "note": "Fitted on heating-season rows (Oct-Apr) with HP power > 0.3 kW.",
+    "holdout_validation": {
+      "split_date": "2026-10-01",
+      "train_metrics": {
+        "n": 9287,
+        "r2": 0.26456746675139353,
+        "mae_kw": 0.14252408917182502,
+        "rmse_kw": 0.20291188722323295
+      },
+      "test_metrics": {
+        "n": 3323,
+        "r2": 0.4326956883075739,
+        "mae_kw": 0.126502018360657,
+        "rmse_kw": 0.1958645070066096
+      }
+    }
+  }
+}
