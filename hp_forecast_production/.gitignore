@@ -72,3 +72,7 @@ data/backtest/
 
 # Local advisory state and access key
 data/mpc/
+
+.env
+.env.*
+!.env.example

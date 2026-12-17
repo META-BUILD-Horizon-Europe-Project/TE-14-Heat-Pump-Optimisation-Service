@@ -33,7 +33,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("ACTUATOR_MODE", "live")
     monkeypatch.delenv("ACTUATOR_GATEWAYS", raising=False)
     def plan(on, supply, status="forecast", valid=FUTURE):
-        (tmp_path/"hp3.json").write_text(json.dumps(dict(valid_until=valid, summary=dict(status=status),
+        (tmp_path/"hp3.json").write_text(json.dumps(dict(heatpump_id=3, valid_until=valid, summary=dict(status=status),
                                                          next_action=dict(on=on, supply_c=supply))))
     return plan
 
@@ -112,3 +112,32 @@ def test_actuator_endpoints_require_key_and_default_to_dry_run(env, monkeypatch)
     assert http.post("/actuator/3/run", headers=headers).json()["dry_run"] is True
     assert http.post("/actuator/3/run?dry_run=false", headers=headers).json()["dry_run"] is False
     assert http.get("/actuator/3/status", headers=headers).json()["configured_mode"] == "live"
+
+
+@pytest.mark.parametrize("value", [None, "bad", "nan", float("inf"), 35.4])
+def test_bad_temperature_cannot_verify(value):
+    client = Client({"status": "on", "leavingWaterTemperature": value})
+    assert not actuator.verify(client, "gw", dict(on=True, supply_c=36))
+    assert not actuator.verify(Client({"status": "on"}), "gw", dict(on=True, supply_c=36))
+
+
+def test_uncertain_off_is_counted_and_recovered(env, monkeypatch):
+    env(False, None)
+    client = Client({})
+    def timeout(*args, **kwargs):
+        raise actuator.requests.Timeout("private-gateway")
+    monkeypatch.setattr(client, "post", timeout)
+    result = actuator.run(3, False, client)
+    assert result["decision"] == "error" and "private-gateway" not in str(result)
+    state = actuator.load_state(3, "live")
+    assert state["calls"] == 1 and state["pending_off"]
+    state.pop("retry_after")
+    actuator.save_state(3, "live", state)
+    env(False, None, valid="2000-01-01T00:00:00Z")
+    assert actuator.run(3, False, Client({"status":"on"}))["verified"]
+
+
+def test_reject_out_of_bounds_plan(env):
+    env(True, 99)
+    client = Client({})
+    assert actuator.run(3, False, client)["decision"] == "noop" and not client.posts

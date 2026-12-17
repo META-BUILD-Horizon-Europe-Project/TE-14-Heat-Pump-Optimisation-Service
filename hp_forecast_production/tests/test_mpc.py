@@ -133,3 +133,46 @@ def test_zenith_flag_on_live_endpoints(monkeypatch, tmp_path):
     assert [a[2] for a in seen] == [service.prices, service.prices]
     assert client.post("/optimize/dispatch", json={"mode": "mpc", "heatpump_id": 3}, headers=headers).status_code == 200
     assert len(seen[-1]) == 2
+
+
+def test_mass_only_interpolation_keeps_measured_air():
+    from src import actuator
+    now = pd.Timestamp("2026-12-17T11:15Z")
+    class Sensors:
+        def fetch_netatmo(self, *args):
+            idx = pd.date_range("2026-12-16T19:45Z", "2026-12-17T10:45Z", freq="h")
+            return pd.DataFrame(dict(timestamp=idx.delete([7, 8, 9]),
+                                     temperature=[24.]*7 + [24.1]*5 + [23.6]))
+    diag = {}
+    verified = dict(observed_at=now, elapsed=4, on=False, starts_today=1)
+    state, _, _, stamp = mpc.feedback(Sensors(), mpc.get_site(2), load_site(2), now, verified, diagnostics=diag)
+    assert state.air == 23.6 and pd.Timestamp(stamp) == now-pd.Timedelta(minutes=30)
+    assert diag["mass_history_gap"]["interpolated_slots"] == 15
+    assert "manual advice" in actuator.usable(diag, 2)
+    with pytest.raises(mpc.Unavailable, match="90 minutes"):
+        mpc.feedback(Sensors(), mpc.get_site(2), load_site(2), now+pd.Timedelta(hours=2), verified)
+
+
+@pytest.mark.parametrize("hours, temps", [([0,5],[21.,21.]), ([0,4],[21.,22.]), ([0,3,6],[21.,21.,21.])])
+def test_unreliable_history_still_blocks(hours, temps):
+    idx = pd.Timestamp("2026-12-17T00:00Z")+pd.to_timedelta(hours,unit="h")
+    with pytest.raises(mpc.Unavailable):
+        mpc._mass_history(pd.Series(temps,index=idx), idx[-1])
+
+
+def test_failure_diagnostic_never_refreshes_plan(monkeypatch, tmp_path):
+    monkeypatch.setattr(mpc, "ROOT", tmp_path)
+    path = tmp_path/"hp2.json"
+    path.write_text('{"valid_until":"2000-01-01T00:00Z"}')
+    before = path.stat().st_mtime_ns
+    def fail(hp):
+        raise mpc.Unavailable("No Netatmo readings")
+    monkeypatch.setattr(mpc,"compute",fail)
+    with pytest.raises(mpc.Unavailable):
+        mpc.publish(2)
+    with pytest.raises(mpc.Unavailable, match="Expired MPC result.*No Netatmo readings"):
+        mpc.latest(2)
+    assert path.stat().st_mtime_ns == before
+    monkeypatch.setattr(mpc,"compute",lambda hp: dict(valid_until="2099-12-31T12:00Z"))
+    mpc.publish(2)
+    assert not (tmp_path/"failure_2.json").exists()

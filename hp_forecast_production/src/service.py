@@ -21,6 +21,8 @@ from .models.forecaster import ForecastResult, ForecastUnavailable, PowerForecas
 from .models.mamba_model import ModelInference
 from .optimization.planner import DayPlan, heating_curve_baseline, plan_day
 from .optimization.season import replay
+from .optimization.dispatch import load_site
+from .optimization.validation import indoor_series, observations, summarize
 from .optimization.setpoint import SetpointModel
 from .optimization.thermal import ThermalModel, has_own_thermal_params, load_thermal_params, thermal_params_dict
 from .utils.logger import get_logger
@@ -41,6 +43,10 @@ class InputError(ValueError):
 
 class DataUnavailable(RuntimeError):
     """Required real data is unavailable and fallbacks are not allowed (HTTP 503)."""
+
+    def __init__(self, message, **context):
+        super().__init__(message)
+        self.context = context
 
 
 def _iso(index: pd.DatetimeIndex) -> List[str]:
@@ -351,7 +357,10 @@ class HPService:
         comfort_max_c: Optional[float] = None,
         include_daily: bool = False,
         zenith: bool = False,
+        baseline: str = "mamba",
     ) -> dict:
+        if baseline not in ("mamba", "heating_curve"):
+            raise InputError("Expected mamba or heating_curve")
         ids = heatpump_ids or [2, 3, 4]
         if not set(ids) <= {2, 3, 4}:
             raise InputError("Binary dispatch is calibrated for heat pumps 2, 3 and 4 only")
@@ -362,12 +371,12 @@ class HPService:
         sites = [self.site(i) for i in dict.fromkeys(ids)]
         try:
             today = pd.Timestamp.now(tz=settings.timezone).tz_localize(None).normalize()
-            end = pd.Timestamp(end_date).normalize() if end_date else today
+            end = pd.Timestamp(end_date).normalize() if end_date else today - pd.Timedelta(days=1)
             start = pd.Timestamp(start_date).normalize() if start_date else end - pd.Timedelta(days=29)
         except (ValueError, TypeError):
             raise InputError("Invalid start_date/end_date. Use YYYY-MM-DD.") from None
-        if start >= end:
-            raise InputError(f"Start date ({start.date()}) must be before end date ({end.date()})")
+        if start > end:
+            raise InputError(f"Start date ({start.date()}) must be on or before end date ({end.date()})")
         days = [d for d in pd.date_range(start, end, freq="D") if d.month in (10, 11, 12, 1, 2, 3, 4)]
         if not days:
             raise InputError("The requested period contains no heating-season days (Oct-Apr)")
@@ -377,7 +386,17 @@ class HPService:
 
         started = time.time()
         failed: Dict[str, str] = {}
+        requested = len(days)
+        pending = {str(d.date()): "in_progress" if d == today else "future" for d in days if d >= today}
+        days = [d for d in days if d < today]
+        period = dict(start_date=str(start.date()), end_date=str(end.date()), heating_days_in_range=requested,
+                      pending_days=pending, pending_pump_days=len(pending)*len(sites))
+        if not days:
+            return dict(period=dict(period, total_days_analyzed=0, total_days_failed=0, failed_days={}),
+                        metadata=dict(status="pending", baseline=baseline, warnings=["No completed local days yet."]))
         price_days = self._season_prices(days, zenith, failed)
+        dam_issues = {} if zenith else failed.copy()
+        dam = self._season_prices(days, False, dam_issues) if zenith else price_days
         weather_days: Dict[pd.Timestamp, np.ndarray] = {}
         for i in range(0, len(days), WEATHER_CHUNK_DAYS):
             chunk = days[i:i + WEATHER_CHUNK_DAYS]
@@ -397,7 +416,36 @@ class HPService:
                 failed.setdefault(str(d.date()), "no weather data")
 
         def run(site):
-            return site, replay(site.heatpump_id, days, price_days, weather_days, tin0, self.setpoint_for(site))
+            first = days[0].tz_localize(settings.timezone)
+            last = days[-1].tz_localize(settings.timezone)
+            stop = (days[-1]+pd.Timedelta(days=1)).tz_localize(settings.timezone)
+            history = indoor = None
+            errors = (OSError, ValueError, RuntimeError, LookupError, TypeError, AttributeError)
+            try:
+                history = mpc.power_history(self.client, site, first, last)
+            except errors as exc:
+                logger.warning("season_meter_unavailable", hp=site.heatpump_id, error=type(exc).__name__)
+            try:
+                net = self.client.fetch_netatmo(site.building_id, first.tz_convert("UTC")-pd.Timedelta(minutes=75),
+                                                stop.tz_convert("UTC"))
+                indoor = indoor_series(net)
+            except errors as exc:
+                logger.warning("season_indoor_unavailable", hp=site.heatpump_id, error=type(exc).__name__)
+            frames = observations(days, history, indoor, dam)
+            issues = {}
+            models = load_site(site.heatpump_id)
+            result = replay(site.heatpump_id, days, price_days, weather_days, tin0,
+                            self.setpoint_for(site) if baseline == "heating_curve" else None, site=models,
+                            baseline=baseline, history=history, frames=frames, issues=issues)
+            data = pd.concat(frames.values())
+            report = summarize(data, models[0].threshold)
+            report.update(heatpump_id=site.heatpump_id, forecast_issues=issues,
+                          missing_slots={str(d.date()): dict(shelly=int(f.meter.isna().sum()),
+                                                             netatmo=int(f.temperature.isna().sum()))
+                                         for d, f in frames.items() if f.meter.isna().any() or f.temperature.isna().any()})
+            if include_daily:
+                report["daily"] = {str(d.date()): summarize(f, models[0].threshold) for d, f in frames.items()}
+            return site, result, data, report
 
         with ThreadPoolExecutor(max_workers=len(sites)) as pool:
             replays = list(pool.map(run, sites))
@@ -405,7 +453,14 @@ class HPService:
         per_building, daily_rows = [], []
         totals = dict.fromkeys(("base_eur", "opt_eur", "base_kwh", "opt_kwh", "base_cold_h", "base_hot_h",
                                 "opt_cold_h", "opt_hot_h", "starts", "on_h", "days"), 0.0)
-        for site, (rows, hp_failed) in replays:
+        validation = summarize(pd.concat([item[2] for item in replays], ignore_index=True))
+        validation.update(by_heatpump=[item[3] for item in replays], price_source="HEnEx Mainland Greece MCP",
+                          price_issues=dam_issues,
+                          notes=["Three-way costs use shared metered, forecast, dispatch and HEnEx intervals only.",
+                                 "Bias is forecast minus meter. R² is null for constant or missing measurements.",
+                                 "Netatmo uses the latest reading within 75 minutes at slot end. Longer gaps are unknown.",
+                                 "ON hours are inferred from meter thresholds. Dispatch is simulated."])
+        for site, (rows, hp_failed), _, report in replays:
             failed.update(hp_failed)
             if not rows:
                 continue
@@ -442,27 +497,39 @@ class HPService:
 
         if totals["days"] == 0:
             raise DataUnavailable(
-                f"No days could be analysed: {'ZENITH' if zenith else 'HEnEx'} prices and weather are required for "
-                f"every day ({len(failed)} day(s) unavailable, e.g. {list(failed.items())[:3]})."
+                f"No days could be analysed: {'ZENITH' if zenith else 'HEnEx'} prices, weather and {baseline} inputs are required for "
+                f"each comparison. Examples: {list(failed.items())[:3]}.",
+                validation=validation, period=dict(period, total_days_analyzed=0,
+                                                   total_days_failed=len(days)*len(sites), failed_days=failed)
             )
         n_hp = len(per_building)
         saving = totals["base_eur"] - totals["opt_eur"]
         base_kwh, opt_kwh = totals["base_kwh"], totals["opt_kwh"]
         warnings = [
-            "Model comparison, not measured savings: the same outdoor series drives the plan and the evaluation.",
-            "Baseline is the weather-compensation curve with the fitted duty model. Optimised is binary ON/OFF "
+            "See validation for independent Shelly and Netatmo observations. Model comparison, not measured savings: the same outdoor series drives the plan and the evaluation.",
+            "Optimised is binary ON/OFF "
             "dispatch with the end-of-day heat reserve. Both carry their own state between consecutive days.",
             "Costs are wholesale energy only." + (" Prices are ZENITH predictions, not published HEnEx MCP." if zenith else ""),
         ]
+        for check in validation["by_heatpump"]:
+            r2 = check["mamba_validation"]["r2"]
+            if r2 is not None and r2 < 0:
+                warnings.append(f"HP {check['heatpump_id']} Mamba R² is negative over the matched intervals. "
+                                "The measured mean has lower squared error.")
+            if check["measured"]["intervals"] < check["expected_intervals"]:
+                warnings.append(f"HP {check['heatpump_id']} has incomplete meter coverage. Check validation.by_heatpump[].missing_slots.")
+        if baseline == "mamba":
+            warnings.append("Mamba uses the last four hours and a rolling load level from up to 72 hours of prior readings. "
+                            "Baseline comfort is a 2R2C estimate. Dates may overlap model training.")
         if 2 in ids:
             warnings.append("HP 2 has poor held-out power accuracy. Treat its results as experimental.")
         out = {
             "period": {
-                "start_date": str(start.date()), "end_date": str(end.date()),
-                "heating_days_in_range": len(days), "days_per_building": round(totals["days"] / n_hp, 1),
-                "total_days_analyzed": int(totals["days"]), "total_days_failed": len(failed),
-                "failed_days": dict(list(failed.items())[:50]),
+                **period, "days_per_building": round(totals["days"] / n_hp, 1),
+                "total_days_analyzed": int(totals["days"]), "total_days_failed": int(len(days)*len(sites)-totals["days"]),
+                "failed_days": failed,
             },
+            "validation": validation,
             "buildings": {
                 "count": n_hp, "heatpump_ids": [b["heatpump_id"] for b in per_building],
                 "building_ids": [b["building_id"] for b in per_building], "details": per_building,
@@ -491,14 +558,14 @@ class HPService:
                 "total_compressor_starts": int(totals["starts"]),
             },
             "metadata": {
-                "baseline": "heating_curve (calibrated physical model of the existing controller)",
+                "baseline": baseline,
                 "optimization_strategy": "Binary ON/OFF MILP dispatch (2R2C thermal model) with end-of-day heat reserve",
                 "price_source": "ZENITH predictions" if zenith else "HEnEx Mainland Greece MCP",
                 "initial_temperature_c": tin0,
                 "location": "Thessaloniki, Greece", "latitude": settings.default_latitude,
                 "longitude": settings.default_longitude,
                 "buildings_analyzed": n_hp, "runtime_s": round(time.time() - started, 1),
-                "note": "Days without real prices or weather are skipped and restart the state from the initial temperature.",
+                "note": "Days with missing inputs or failed solves are skipped and restart the state from the initial temperature.",
                 "warnings": warnings,
             },
         }

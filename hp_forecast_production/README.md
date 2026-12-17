@@ -1,6 +1,6 @@
 # Heat pump optimisation service · TE-14
 
-API **1.3.0** produces advisory schedules for HP 2, HP 3 and HP 4. Every 15 minutes,
+API **1.9.0** produces advisory schedules for HP 2, HP 3 and HP 4. Every 15 minutes,
 model predictive control (MPC) revises the plan through midnight in Athens. A separate
 Mamba forecast estimates what the same pump would consume under normal operation.
 
@@ -37,22 +37,25 @@ endpoint uses the ZENITH prediction service and may return fallback prices.
 
 ## Start the API and worker
 
-Run commands from `hp_forecast_production/`. Configure the pilot connection in
-`.env` and ensure the following files are available before building the image.
+Run commands from `hp_forecast_production/`. Copy `.env.example` to `.env` on first install, set the pilot credentials and ensure the following files are available before building the image.
 
 - `data/calibration/dispatch.json` contains electrical and thermal fits.
 - `data/calibration/baseline_hp2.pt`, `baseline_hp3.pt` and `baseline_hp4.pt` contain the per-pump Mamba weights.
 - The original day-ahead endpoints use separate artefacts in `data/models/`.
 
-If the dispatch or baseline files are missing, use the local Python setup below and
-run `python scripts/fit_dispatch.py` and `python scripts/train_baseline.py` with
-pilot data access. Both scripts replace their respective files.
+Restore the matching dispatch and three baseline files from this release as a set.
+The legacy fitting scripts overwrite live files. Use the isolated recalibration procedure below.
 
 ```sh
 docker compose up -d --build
 docker compose ps
 curl --fail-with-body http://localhost:8000/health
 ```
+
+For the tested Python 3.10 Linux ARM64 dependency versions, use `requirements-linux-arm64.lock`
+in place of `requirements.txt` in a clean build directory. The standard Dockerfile uses compatible
+version ranges for portability. The base image and OS packages can change between builds.
+Only deploy on a trusted network. Keep the generated key, meter history and logs outside Git.
 
 For local development, create a Python environment and run the API in one terminal.
 Start `python -m src.mpc_worker` in a second terminal with the same environment.
@@ -61,15 +64,189 @@ Export any custom `MPC_API_KEY` and `MPC_METER_TIMEZONE` in both terminals.
 ```sh
 python3.11 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt httpx
+python -m pip install -r requirements-dev.txt
 python -m pytest -q
 python -m uvicorn src.api.main:app --port 8000
 ```
+
+## Read a schedule for manual use
+
+Open [Swagger](http://localhost:8000/docs), choose **Optimization → GET /optimize/schedule**,
+select **Try it out**, enter the private `X-MPC-Key` and select **Execute**.
+Expand `schedules`, choose a pump, then open `intervals` for every quarter-hour or `periods` for the grouped view. For one pump use
+`GET /optimize/schedule/{heatpump_id}` with ID 2, 3 or 4.
+Both routes default to the cached HEnEx worker plan. Select `controller=rooms` for a fresh room-aware calculation. Neither route sends commands or changes pump settings.
+
+| Example period (Athens time) | Recommendation |
+|---|---|
+| 18:00–19:00 | ON · 35 °C supply water |
+| 19:00–19:30 | ON · 36 °C supply water |
+| 19:30–21:00 | OFF |
+
+A temperature change starts a new ON period. Adjacent OFF slots merge even if the underlying
+heating curve changes. OFF has `supply_c: null` and requires separate enable/disable control.
+The temperature is a heating-curve recommendation for water leaving the pump, not the room
+thermostat setting. The unit may still cycle under its own controller.
+
+**Check `valid_until` before using the advice.** The first period begins at the current
+quarter-hour boundary, which may have already passed. Refresh at the next quarter-hour even
+when that period extends further. Later periods through midnight are provisional. Always
+read the pump's `warnings` and `summary.status`.
+
+```sh
+# Run from the service folder. Set MPC_API_KEY first if you configured your own key.
+key="${MPC_API_KEY:-$(cat data/mpc/api.key)}"
+curl --fail-with-body -H "X-MPC-Key: $key" http://localhost:8000/optimize/schedule
+curl --fail-with-body -H "X-MPC-Key: $key" http://localhost:8000/optimize/schedule/3
+```
+
+The single-pump response includes `heatpump_id`, `advisory_only`, `timezone`, `valid_until`,
+`price_source`, `summary`, `warnings`, `analysis`, `intervals` and `periods`. One example period is shown below.
+
+```json
+{
+  "start": "2026-12-17T18:00:00+02:00",
+  "end": "2026-12-17T19:00:00+02:00",
+  "state": "ON",
+  "supply_c": 35,
+  "duration_minutes": 60,
+  "label": "18:00–19:00 · ON · 35 °C"
+}
+```
+
+Starts are inclusive and ends exclusive. Use the ISO timestamps for dates and UTC offsets,
+especially at midnight and clock changes. The all-pump response has `advisory_only: true`,
+a `schedules` list of these pump responses and an `unavailable` list with pump IDs and reasons.
+Missing or expired advice is omitted. HTTP 503 means no requested pump has a usable schedule.
+When available, a 503 includes the latest worker failure for this quarter-hour. Never apply an expired plan.
+An invalid key returns 401 and an unsupported integer pump ID returns 400.
+
+### Room-aware advisory schedules
+
+In [Swagger](http://localhost:8000/docs), choose **GET /optimize/schedule**, select **Try it out**, set `controller` to `rooms`, enter the private `X-MPC-Key` and execute. Use `GET /optimize/schedule/3?controller=rooms` to inspect HP 3 alone. IDs 2 and 4 work identically. Both views include `intervals` and `periods` through Athens midnight. Refresh at `valid_until`. Only the first quarter-hour is current advice.
+
+- `current` is the default v1.8 control logic, served from the HEnEx worker cache. Mamba remains the normal-operation forecast baseline.
+- `rooms` recomputes on demand. It never replaces a worker plan. The actuator rejects a plan containing `room_control`. Both Compose services have physical control disabled.
+- Check `analysis.rooms` for current temperatures, ages, missing probes and conflicting slots. Check `analysis.meter_state` for inferred activity. Each interval shows `coldest_room_c`, `warmest_room_c` and `comfort_margin_c`. These are estimates for recently reporting probes only. A missing probe or conflicting targets require a manual room check.
+- Each probe contributes its latest 5–40 °C reading up to 90 minutes old. The model propagates each room's difference from the mean through the building's 2R2C response with shared thermal mass. One compressor serves all rooms. The solver penalises the worst buffered violation each quarter-hour. These soft limits cannot guarantee comfort or independently regulate rooms.
+- The margin uses the October–November 80th percentile absolute two-hour change error (0.186, 0.503 and 0.323 °C for HP 2, 3 and 4). Multiply by the square root of (oldest reading age plus forecast lead) divided by 120 minutes, then clamp to 0.10–0.85 °C. This is a heuristic allowance.
+- Shelly power above the calibrated threshold indicates activity. Inactivity requires two consecutive completed quarters at or below the midpoint between idle and threshold. Ambiguous readings retain the prior estimate with an uncertainty warning. HP 2 uses magnitude for reversed polarity. Pump status and standby power cannot prove compressor operation.
+
+### Rolling comparison, 1–16 December 2026
+
+All times use Europe/Athens. Each policy re-solves the remaining day at every quarter-hour and uses only its first decision. Historical HEnEx MCP is in EUR/kWh. Costs exclude retail charges. Historical Open-Meteo weather proxies the forecast available at decision time, so forecast uncertainty is understated. These are retrospective diagnostics on the pilot data, with no field actuation or verified savings.
+
+**Recorded-feedback replay.** All three Shelly series cover 1,536 quarters each. Netatmo typically reported hourly. Decisions use completed power intervals and readings timestamped by the decision, without looking ahead or assuming a new indoor measurement every quarter. The two policies produced advice on the same 2,259 of 4,608 pump intervals. The other 2,349 were blocked by indoor history gaps (2,044) or stale readings (305). No solver failed on accepted intervals. Each replay decision returns to actual historical operation at the next step, so the partial totals cannot indicate achievable savings.
+
+| HP | Actual energy / HEnEx cost, full period | Paired decisions | Current → rooms cost of paired actions |
+|---|---|---:|---:|
+| 2 | 78.91 kWh / €22.33 | 771 | €10.17 → €10.67 |
+| 3 | 139.36 kWh / €40.13 | 605 | €11.11 → €10.15 |
+| 4 | 406.23 kWh / €113.79 | 883 | €25.11 → €17.79 |
+
+**Continuous simulation.** To assess actions that change later temperatures, carry compressor state, minimum run times and thermal state across all 16 days. Reset daily start counts at midnight. After each decision, propagate the 2R2C temperature difference driven by simulated versus metered heating power. Add this difference to available recorded room temperatures. During gaps simulate forward even when live advice would be withheld. The same model estimates policy effects and optimises actions, so this scenario needs independent field validation.
+
+| HP | Cost € | Energy kWh | ON hours | Starts | Cold hours | Hot hours | Hours assessed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 2 | 18.33 → 18.33 | 64.05 → 64.05 | 0 → 0 | 0 → 0 | 0 → 0 | 318 → 318 | 345.25 |
+| 3 | 32.18 → 35.97 | 117.00 → 125.02 | 278 → 311.75 | 47 → 45 | 306 → 300.25 | 68.25 → 89 | 363.25 |
+| 4 | 89.34 → 89.41 | 382.22 → 377.75 | 186 → 183 | 53 → 56 | 11.25 → 7 | 16 → 5.75 | 366.50 |
+
+Arrows compare current → rooms. Count a quarter if any available end-of-interval room estimate is below 19 °C or above 23 °C, with no tolerance. Both can occur simultaneously. Exclude quarters without room data. The final midnight is outside the input grid. Estimated cumulative midnight reserve deficits in kWh thermal were 0 → 0, 26.51 → 24.67 and 7.62 → 16.20 respectively. HP 3 had 6 → 13 time-limited feasible solutions. Repeated runs may vary slightly.
+
+**Decision.** Keep the current controller as default. Continuous cost rose €139.85 → €143.71 and energy rose 563.27 → 566.83 kWh. Reinitialising from measurements every midnight instead gave €93.17 → €98.69, demonstrating sensitivity to state assumptions. HP 2 had only one reporting probe and modelled standby consumption even when OFF. Restore the second probe before relying on extended OFF periods. HP 3 reduced cold severity but increased overheating. Check probe locations, zoning and compressor telemetry with the pilot operator. HP 4 improved both comfort counts, but the midnight reserve deficit increased.
+
+**Other heat sources.** Adding shortwave radiation to a regression on two-hour temperature-change residuals gave December MAE of 0.219 → 0.227 °C (HP 2), 0.478 → 0.284 °C (HP 3) and 0.266 → 0.239 °C (HP 4). Diagnostics used 132, 156 and 147 December windows with same-probe observations near each endpoint, after fitting on October–November. Solar association does not establish a causal gain. No temperature rise above 0.5 °C was seen in 13, 0 and 32 dark low-power windows respectively. HP 3 had no eligible evidence. Independent heater metering or operating logs are needed to distinguish auxiliary heating and occupancy. No solar or auxiliary heat credit is used for control.
+
+Run from the service directory with pilot credentials, network access and a new output directory.
+
+```bash
+python -m scripts.rolling_replay --output data/backtest/rolling-dec16 --workers 4
+```
+
+The fixed-period run writes `comparison.csv`, `evidence.json` and daily traces. Plain filenames represent recorded-feedback decisions, `closed_` resets daily and `continuous_` carries state. Trace times are UTC. Power and meter values are kW. Multiply by 0.25 h and the interval price for cost. Blank replay actions indicate unavailable advice. A zero is an actual OFF recommendation. Keep pilot traces private.
+
+### Detailed intervals and explanations
+
+Both GET routes return both views in the same response. Each `intervals` entry covers
+15 minutes. A 13:15 plan has 43 entries through midnight even if `periods` has only one.
+The first entry covers the entire current quarter-hour, including elapsed minutes.
+Here is the first HP 4 interval from December 17, 2026, rounded for display.
+
+```json
+{
+  "start": "2026-12-17T13:15:00+02:00",
+  "end": "2026-12-17T13:30:00+02:00",
+  "state": "OFF",
+  "supply_c": null,
+  "indoor_end_c": 22.0591,
+  "outdoor_c": 8.125,
+  "price_eur_per_kwh": 0.21022,
+  "power_kw": 0.06874,
+  "energy_kwh": 0.017185,
+  "cost_eur": 0.003613,
+  "reason": "No heating needed to meet the modelled lower limit and midnight reserve."
+}
+```
+
+`indoor_end_c` is predicted air temperature at the end of the interval. `indoor_observed_at`
+dates the initial sensor observation. `energy_kwh` is average electrical kW × 0.25 h,
+including standby. Multiply by `price_eur_per_kwh` to obtain wholesale `cost_eur`.
+The API verifies the energy and cost sums against `summary` before serving the schedule.
+
+`reason` describes relevant conditions such as minimum run/rest, exhausted starts, heating
+need or the price relative to the remaining intervals. It is an interpretation of the plan.
+It does not prove a unique solver motive. `analysis` shows starting air and thermal mass
+temperatures, the comfort range, predicted extremes, cold/hot hours and reserve shortfall.
+The continuous-OFF comparison starts from the same state and uses the same weather.
+It may violate real equipment constraints. The midnight reserve uses the heat-capacity-weighted
+mean of air and mass. It is separate from the air-temperature comfort limit.
+A long OFF period triggers a warning. A spread of at least 1 °C in the latest Netatmo bin
+also triggers a warning on newly computed plans. Review individual rooms and refresh the plan.
+
+### Cooling check for the 13:15 Athens schedule, 17 December 2026
+
+All 43 prices were positive (€0.20000–0.43877/kWh). With no starts required, each building
+retained enough modelled heat to exceed its 21 °C midnight reserve. None fell below 19 °C.
+HP 2 was already warm. All 10.75 hours were predicted above 23 °C even with heating disabled.
+A heating-only controller cannot remove that excess heat.
+
+| Pump | Initial air | Midnight air | Weighted midnight | Standby kWh | Cost |
+|---|---:|---:|---:|---:|---:|
+| HP 2 | 23.60 °C | 23.57 °C | 23.92 °C | 1.793 | €0.60 |
+| HP 3 | 22.75 °C | 20.33 °C | 21.32 °C | 1.421 | €0.48 |
+| HP 4 | 22.10 °C | 20.47 °C | 21.16 °C | 0.739 | €0.25 |
+
+Run `python -m scripts.validate_cooling` from the service folder. It reads Shelly power,
+Netatmo observations and Open-Meteo weather. Results go to `data/backtest/cooling/`.
+The script compares 2, 4 and 10.75 hour windows (±30 min) using matched room sensors
+at both endpoints, with no interpolation of endpoint temperatures. It estimates initial mass
+from prior observations only. Windows do not overlap within a period, threshold and horizon.
+The main test requires complete meter coverage at or below each pump's compressor threshold.
+The sensitivity test lowers this threshold to halfway between idle and active threshold.
+Positive rates mean cooling. The results below pool 1 Dec 2025–30 Mar 2026 and 1 Oct–16 Dec 2026
+for windows close to 10.75 hours with mean outdoor temperature from 2.8 to 8.8 °C.
+
+| Pump | Windows | Measured °C/h | Predicted °C/h | Mean absolute endpoint error |
+|---|---:|---:|---:|---:|
+| HP 2 | 23 | 0.025 | 0.010 | 0.53 °C |
+| HP 3 | 7 | 0.064 | 0.108 | 0.91 °C |
+| HP 4 | 4 | 0.133 | 0.134 | 0.33 °C |
+
+Only HP 2 had comparable long windows on 1–16 December 2026 (11, falling to one at the
+stricter threshold). One HP 3 window ended at 18.80 °C against a predicted 19.96 °C.
+The two latest HP 3 readings in the 13:15 snapshot were 20.7 and 24.8 °C.
+HP 4 had only four long matches, averaging 8.0 °C outdoors versus the plan's 5.8 °C.
+Low electrical power infers compressor inactivity. It cannot rule out partial operation,
+other heating or solar gains. These periods overlap fitting and model selection. This is
+a retrospective check, not a guarantee of comfort or measured savings.
 
 ## Live MPC requests
 
 | Request | Behaviour |
 |---|---|
+| `GET /optimize/schedule` | Read detailed and grouped advisory schedules for HP 2, 3 and 4 |
+| `GET /optimize/schedule/{heatpump_id}` | Read detailed and grouped advisory schedules for one pump |
 | `GET /optimize/dispatch/{heatpump_id}` | Read the worker’s latest unexpired plan for 2, 3 or 4 |
 | `POST /optimize/dispatch` with `"mode":"mpc"` | Recalculate immediately for this request |
 | `GET /optimize/dispatch/{heatpump_id}?zenith=true` | Recalculate now with ZENITH prices. Does not read or replace the worker plan. |
@@ -103,8 +280,7 @@ POST, default false) prices the plan with the ZENITH day-ahead predictions inste
 and the Mamba baseline cost in `summary` use the same ZENITH prices, and the response reports
 `price_source` as `ZENITH` with a warning. The worker only caches HEnEx plans, so a ZENITH request is
 always computed on demand. The service never substitutes a fallback profile: incomplete ZENITH
-coverage, or a daylight-saving changeover day, returns 503. The ZENITH credentials are the existing
-`AUTH_USER` / `AUTH_PASS` in `src/api/main.py`.
+coverage, or a daylight-saving changeover day, returns 503. Set `ZENITH_USERNAME` and `ZENITH_PASSWORD` in `.env`.
 
 ```sh
 curl --fail-with-body -H "X-MPC-Key: $MPC_API_KEY" "http://localhost:8000/optimize/dispatch/3?zenith=true"
@@ -135,7 +311,15 @@ not estimates for this rolling controller.
 Air temperature is the latest available Netatmo quarter-hour mean. A reading
 can be reused for at most 90 minutes. Mass temperature is estimated from up
 to 48 hours of preceding room measurements and the calibrated fabric time
-constant. The midnight reserve anchor comes from observed history. No future
+constant. The midnight reserve anchor requires a real observation near midnight.
+The mass estimator normally holds observations for up to eight missing 15-minute slots.
+For manual advice it can bridge one longer internal gap with linear interpolation when
+the bounding quarter-hour bins are at most four hours apart and their means differ by
+at most 0.5 °C. These are engineering limits for the estimator. They do not establish
+the actual room temperature during the gap. The latest air reading must still be fresh.
+The dispatch response includes `mass_history_gap` and both views include a warning.
+The actuator rejects the interpolated plan. Longer, multiple extended or unstable gaps
+block advice. The separate historical comparison keeps its original coverage rules. No future
 room readings or predicted compressor states are treated as measurements.
 Compressor starts, lockouts and remaining start budget follow observed feedback.
 ON/OFF decisions can change each quarter-hour subject to minimum run/rest
@@ -144,16 +328,18 @@ durations. Supply temperatures are recommendations for ON periods only.
 ### Actuation: from advice to Daikin commands
 
 `src/actuator.py` translates the worker's cached `next_action` into commands for the pilot gateway API
-(TE-12, which wraps the Daikin Onecta cloud). It is **dry-run by default**.
+(TE-12, which wraps the Daikin Onecta cloud). Both Compose services force **ACTUATOR_MODE=off** regardless of `.env`. The worker skips actuation and manual requests only simulate changes.
 
 | Advice | Commands sent (only on change) |
 |---|---|
 | ON with `supply_c` | `POST /gateway/{gw}/temp/{supply_c}/mode/heating`, then `POST /gateway/{gw}/status/on` |
 | OFF | `POST /gateway/{gw}/status/off` |
 
-The gateway id is the pilot database `model_id` of the heat pump (or `ACTUATOR_GATEWAYS`). Each live
-command is read back from `GET /gateway/{gw}/setup/status/`. An unverified or failed command is retried
-after 5 minutes and is never recorded as applied.
+The gateway id is the pilot database `model_id` of the heat pump (or `ACTUATOR_GATEWAYS`). In live mode a
+per-pump lock serialises the worker and manual requests. The gateway must report the requested status
+and, when commanded, a finite leaving-water temperature within 0.5 °C. Failed and uncertain attempts
+consume the budget and trigger a five-minute backoff before the next eligible attempt. An OFF
+request reserves two calls for recovery. A process failure can still prevent recovery.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -162,9 +348,9 @@ after 5 minutes and is never recorded as applied.
 | `ACTUATOR_ALLOW_EXPERIMENTAL` | `false` | HP 2 and plans with `summary.status = experimental` are never actuated unless `true`. |
 | `ACTUATOR_GATEWAYS` | unset | Optional JSON such as `{"3":"<gateway id>"}` to override the lookup. |
 
-Safety rules: nothing is sent for a missing or expired plan. If the unit was last switched OFF and no
-valid plan is available, it is switched back ON (`decision: failsafe`) so a service failure cannot leave
-a building unheated. Note that "ON" means the unit is enabled with a setpoint. It still modulates and
+A missing or expired plan cannot trigger a new schedule. In live mode an earlier confirmed or
+uncertain OFF may trigger an ON recovery attempt, subject to budget, HP 2 restrictions and backoff.
+Note that "ON" means the unit is enabled with a setpoint. It still modulates and
 cycles by itself. The setpoint only takes effect if the unit uses leaving-water-temperature control, so
 check `/gateway/{gw}/setup/status/` per unit first. Every decision is appended to
 `data/mpc/actuator_log.jsonl` (gateway ids are masked).
@@ -174,9 +360,7 @@ check `/gateway/{gw}/setup/status/` per unit first. Every decision is appended t
 | `POST /actuator/{heatpump_id}/run` | One step. `dry_run=true` by default. Sends only if `ACTUATOR_MODE=live` **and** `dry_run=false`. |
 | `GET /actuator/{heatpump_id}/status` | Configuration and the last state the actuator believes it sent. Local only. |
 
-Recommended rollout: run with `ACTUATOR_MODE=dry_run` for several days and compare the logged commands
-with what you expect, test one unit manually through the pilot Swagger, then switch one pump to `live`
-with a small `ACTUATOR_MAX_CALLS_PER_DAY`.
+Use this dry run to inspect the proposed commands. The gateway lookup needs pilot access.
 
 ```sh
 curl --fail-with-body -X POST -H "X-MPC-Key: $MPC_API_KEY" "http://localhost:8000/actuator/3/run"
@@ -192,16 +376,17 @@ curl --fail-with-body -X POST -H "X-MPC-Key: $MPC_API_KEY" "http://localhost:800
 
 ### Baseline quality and HP 2 polarity
 
-Each live Mamba model uses 16 completed meter intervals, local delivery time,
-weather and forecast lead time. It does not see proposed commands. The following
-held-out results use observed outdoor temperatures as a proxy for forecast weather.
-The live response includes the model's own metrics in `summary.baseline_validation`.
+Both rolling and seasonal forecasts blend the v1.5 Mamba with a Mamba trained to predict
+deviations from recent mean load. The load level averages the preceding 24-hour and 72-hour
+means over available valid samples. All 16 most recent quarter-hours are required.
+Inputs stop before the forecast origin. The table shows December 1–16 midnight forecasts.
+The live response exposes these historical metrics under `summary.baseline_validation`.
 
 | Pump | Building | Shelly meter | Power MAE | R² |
 |---|---|---|---|---|
-| HP 2 | 3 | 2 | 149 W | −0.076 |
-| HP 3 | 6 | 8 | 63 W | 0.423 |
-| HP 4 | 7 | 10 | 457 W | 0.183 |
+| HP 2 | 3 | 2 | 62 W | −0.026 |
+| HP 3 | 6 | 8 | 52 W | −0.180 |
+| HP 4 | 7 | 10 | 704 W | 0.169 |
 
 A `forecast` status means the calculation completed. It does not guarantee accuracy.
 HP 2 and models with nonpositive validation R² receive `experimental` status.
@@ -209,7 +394,34 @@ For HP 2 only, live inference uses the magnitude of dedicated-meter power from
 29 April 2026 at 13:45 Athens time following a reported polarity reversal.
 Raw readings retain their signs. Both signs occur on the same day. Verify the meter
 against a known load before relying on HP 2 recommendations. Historical calibration
-and backtests retain their original data filters.
+scripts predating v1.6 retain their original data filters.
+
+### Reproducing the v1.6 comparison
+
+Run `python -m scripts.refit_pilot data/backtest/refit-v16` from the service checkout with pilot access.
+Choose a new destination. The script writes candidate checkpoints and `comparison.json` there.
+It leaves active files unchanged. The v1.5 reference set is in `data/calibration/reference_v15/`.
+Reverting requires restoring all four reference files together and restarting the API and worker.
+
+The residual model trains on 6-hourly origins in October through 16 November 2026.
+November 17–30 determines the epoch, residual scale and blend weights. The Bayesian 2R2C update
+uses the previous fit as a log-normal prior and robust one-day and overlapping seven-day errors.
+It uses October–November observations for all sites and 120 additional cold-season calendar days
+starting December 1, 2025 for HP 3. COP stays at 3 and the electrical model stays fixed.
+Shelly uses Athens timestamps and the HP 2 polarity correction. Netatmo readings are averaged
+within quarter-hour buckets. Thermal errors use measured power and observed temperature targets.
+Daily runs reset both thermal states from the latest available measurement at midnight.
+The continuous check initialises once. Dispatch separately starts at 21 °C and carries state.
+
+| Pump | 24 h temperature MAE, old → new | Continuous MAE, old → new |
+|---|---|---|
+| HP 2 | 0.581 → 0.336 °C | 3.964 → 1.124 °C |
+| HP 3 | 1.102 → 1.098 °C | 1.460 → 1.093 °C |
+| HP 4 | 0.520 → 0.493 °C | 0.890 → 0.588 °C |
+
+December 1–16, 2026 informed candidate selection. Treat these retrospective scores as provisional.
+The measured reference cost was €176.25. Simulated cost went from €155.67 to €155.17.
+Validate on new cold days before relying on predicted comfort, particularly for HP 2 and HP 3.
 
 ### Troubleshooting
 
@@ -229,17 +441,20 @@ Their prices, models and response fields differ from live MPC. In particular,
 
 ### Season replay (`/optimize/winter-season`)
 
-`POST /optimize/winter-season` replays consecutive heating-season days (Oct–Apr) for HP 2, 3 and 4. It
-no longer uses the setpoint planner. Each day compares two policies, each carrying its own indoor and
-compressor state into the next day:
+`POST /optimize/winter-season` replays consecutive heating-season days (Oct–Apr) for HP 2, 3 and 4. Both
+policies carry separate indoor air and fabric temperatures between consecutive days. Dispatch also
+carries compressor state. Each comparison uses the same 96 quarter-hour prices and outdoor values.
 
-* **baseline:** the weather-compensation heating curve with the fitted duty model.
+* **baseline:** Mamba forecasts a full day from up to 72 hours of history before Athens midnight.
+  The 2R2C simulation converts power above idle into heat for an estimate of comfort. Missing history
+  or weights exclude the pump-day from both totals. There is no automatic switch to the curve.
 * **optimised:** the binary ON/OFF dispatch MILP with the end-of-day heat reserve, using the same
   limits as the live MPC (4-slot minimum ON/OFF, at most 8 starts).
 
 | Request field | Behaviour |
 |---|---|
-| `start_date`, `end_date` | Default: the last 30 days up to today (Athens). At most 62 heating days per request. |
+| `baseline` | `mamba` (default) or `heating_curve` for the fitted weather-compensation controller. |
+| `start_date`, `end_date` | Default: the last 30 completed days through yesterday (Athens). At most 62 heating days per request. |
 | `heatpump_ids` | Subset of 2, 3, 4 (default all). HP 1 has no dispatch calibration. |
 | `zenith` | `false` (default) prices with published HEnEx MCP. `true` uses ZENITH predictions. |
 | `tin_initial` | Starting air and fabric temperature (default 21 °C) for the first day and after any gap. |
@@ -255,9 +470,42 @@ are not measured savings. Costs are wholesale energy only. HP 2 remains experime
 
 ```sh
 curl --fail-with-body -H 'Content-Type: application/json' \
-  -d '{"start_date":"2026-12-01","end_date":"2026-12-04","heatpump_ids":[3],"zenith":true}' \
+  -d '{"start_date":"2026-12-01","end_date":"2026-12-04","heatpump_ids":[2,3,4],"include_daily":true}' \
   http://localhost:8000/optimize/winter-season
 ```
+
+Check `metadata.baseline`, `period.failed_days`, `cost_totals`, `energy_totals`, `comfort` and
+`buildings.details`. Select `"baseline":"heating_curve"` to reproduce the previous comparison.
+On 1–4 December 2026 HEnEx prices, Mamba estimated €35.92 and 150.73 kWh for all three pumps.
+Dispatch estimated €32.74 and 160.91 kWh with zero cold or hot hours. The curve estimated €42.88.
+Historical dates can overlap training. HP 4 drove most of the estimated savings.
+
+### Independent historical validation
+
+Use `POST /optimize/winter-season` with `{"start_date":"2026-12-01","end_date":"2026-12-17","include_daily":true}`.
+Dates are inclusive in Europe/Athens. Current and future dates go in `period.pending_days`.
+An entirely pending request returns HTTP 200 without totals. A single completed day is valid.
+If no completed day can be simulated, HTTP 503 includes the available validation and failure reasons.
+Clock-change days retain measured energy but are excluded from the fixed 96-slot comparison.
+
+The existing cost and energy totals use the selected baseline (default Mamba) and price source.
+The separate `validation` object always values available measurements at HEnEx wholesale prices,
+including when a ZENITH schedule is being evaluated. Consult `by_heatpump` for each site.
+
+| Field under validation | Interpretation |
+|---|---|
+| `measured` | Shelly kWh across valid slots, HEnEx cost across priced slots and both interval counts. HP 2 uses the existing time-bounded polarity correction. |
+| `three_way` | Measured, Mamba and optimised energy and cost on identical priced intervals. Positive savings mean dispatch costs less than measured operation. |
+| `mamba_validation` | Quarter-hour MAE, RMSE and signed forecast-minus-meter bias in kW, plus R² over all matched predictions in this request, independent of price or solver availability. Null R² indicates missing or constant observations. Fleet scores pool all samples and can obscure poor site accuracy. |
+| `measured.netatmo` | Latest Netatmo reading at interval end, up to 75 minutes old. Direct interval count, covered hours and unknown hours are separate. No comfort claim is made for unknown hours. |
+| `matched_comfort` | Netatmo and both simulated temperatures compared on common intervals, with the configured tolerance. |
+| `by_heatpump[].daily` | Date-keyed validation for each completed day with `include_daily=true`. Inspect `missing_slots` and `forecast_issues` for coverage, history and model problems. |
+
+Historical Mamba predictions use observed weather as a proxy and only pre-midnight meter history.
+Meter-based active hours use an electrical threshold and cannot confirm the compressor state.
+For HP 3, run `python -m scripts.diagnose_hp3` for the December 1–16 sensitivity study.
+It varies the terminal reserve and assumed heat per electrical kWh in memory. It never writes
+calibration or gateway commands. Modelled thermal capacity requires pilot verification.
 
 ### Day-ahead pipeline
 
@@ -356,7 +604,7 @@ SUPPLY_SP_STEP_C=1.0
 Further knobs (`src/config.py`): setpoint hold (`SETPOINT_HOLD_INTERVALS`, default 4 = hourly), energy floor,
 penalty weights, number of random starts, history staleness limit, thermal parameters, model paths.
 Dispatch and MPC also use `MIN_ON_TIME`, `MIN_OFF_TIME` (default 4 intervals each) and `MAX_CYCLES_PER_DAY` (default 8).
-The DAM client credentials live in `src/api/main.py` (`AUTH_USER` / `AUTH_PASS`).
+Keep `.env` private. Set `ZENITH_USERNAME` and `ZENITH_PASSWORD` for the prediction service.
 
 Two variables are read directly from the environment by both the API and the worker:
 
@@ -387,12 +635,13 @@ Run from the service directory. Scripts that fetch pilot data need API credentia
 | `calibrate_rc2.py` | Bayesian 2R2C thermal validation | `data/calibration/rc2_validation.json`, `rc2_candidates.json` |
 | `fit_dispatch.py` | Electrical and thermal fits used by the dispatch MILP and live MPC | `data/calibration/dispatch.json` |
 | `train_baseline.py` | Per-pump Mamba baseline for the live cost comparison | `data/calibration/baseline_hp{2,3,4}.pt` |
+| `benchmark_forecasters.py <mamba_run_dir>` | Offline day-ahead benchmark of the Mamba against slot-mean, yesterday, previous-24 h and gradient-boosting forecasts (reads the notebook's `inputs.csv`) | `data/backtest/forecast_benchmarks/<run>/metrics.csv`, `predictions.csv` |
 | `backtest_dam.py` | Historical DAM replay of setpoint planners | `data/backtest/daily.csv`, `exclusions.csv` |
 | `backtest_dispatch.py` | Historical replay of curve, current and binary dispatch policies | `data/backtest/dispatch_daily.csv`, `dispatch_trace.csv`, `dispatch_excluded.csv` |
 
 `fit_dispatch.py`, `train_baseline.py` and both backtests reuse the data windows and loaders
 from `calibrate_rc2.py`, and `backtest_dispatch.py` reuses helpers from `backtest_dam.py`.
-`python -m pytest -q` runs the offline test suite (109 tests, no network or pilot access).
+`python -m pytest -q` runs the offline test suite (150 tests, no network or pilot access).
 
 ## Project layout
 
@@ -557,7 +806,7 @@ The explicit 96-slot simulation mode of `POST /optimize/dispatch` uses dedicated
 The new endpoint never sends commands. A separate verified enable interface is
 required to implement OFF. Passing the water temperature alone will not do so.
 
-Run in the service directory with dependencies from requirements.txt.
+Legacy v1.5 reproduction only. Use a disposable checkout to avoid overwriting the deployed thermal models.
 
 ```sh
 python scripts/fit_dispatch.py

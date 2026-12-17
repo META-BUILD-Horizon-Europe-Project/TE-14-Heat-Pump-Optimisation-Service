@@ -1,10 +1,12 @@
 ## **General Information and Purpose**
 
-**TE ID & Name:** TE-14 - Demand Response, Grid interaction & Flexibility Planning (Heat Pump Optimisation Service), API version 1.3.0
+**TE ID & Name:** TE-14 - Demand Response, Grid interaction & Flexibility Planning (Heat Pump Optimisation Service), API version 1.9.0
+
+For setup, credentials and examples see the [service guide](hp_forecast_production/README.md).
 
 **Description and purpose:** A **model predictive control (MPC)** service that decides, every **15 minutes**, whether each heat-pump compressor should be **ON or OFF from the current interval until midnight (Europe/Athens)**, and at which supply-water temperature while ON, for **HP 2, HP 3 and HP 4**. The service **minimises the heat-pump electricity cost** (sum of kW × 0.25 h × price) at the published **HEnEx Mainland Greece day-ahead market clearing prices (MCP)**, or at **ZENITH price predictions** on request, while **enforcing** indoor comfort (19-23 °C by default), compressor limits (minimum 4 intervals ON and OFF, at most 8 starts per day) and an **end-of-day heat reserve** so that the building is not left depleted at midnight. A per-pump **Mamba** model forecasts what the same pump would consume under normal operation, which gives a forecast cost saving at identical prices.
 
-The service is **advisory by default**: only `next_action` applies to the current interval, and only until `valid_until`. An **actuator** can turn the advice into Daikin commands through the pilot gateway API (TE-12). It is **dry-run by default** and sends commands only when explicitly enabled. The original **day-ahead setpoint planner** (`/optimize`) and an offline **season replay** (`/optimize/winter-season`) are kept for analysis. Domestic hot water is not modelled.
+The service is **advisory by default**: only `next_action` applies to the current interval, and only until `valid_until`. An **actuator** can turn the advice into Daikin commands through the pilot gateway API (TE-12). Both Compose containers force **ACTUATOR_MODE=off**. Manual actuator requests can only simulate commands in this deployment. The original **day-ahead setpoint planner** (`/optimize`) and an offline **season replay** (`/optimize/winter-season`) are kept for analysis. Domestic hot water is not modelled.
 
 The system runs as two containers sharing one data volume: the **API** (FastAPI) and the **MPC worker**, which recomputes the plans at every quarter-hour boundary and optionally calls the actuator.
 
@@ -25,8 +27,8 @@ The system runs as two containers sharing one data volume: the **API** (FastAPI)
 - **Cost Minimisation:** Minimise the sum of electrical energy × price, as a mixed-integer programme on a calibrated 2R2C thermal model and per-pump electrical fit. Prices are HEnEx MCP by default or ZENITH predictions with the `zenith` flag. No synthetic price profile is ever substituted.
 - **Baseline & Savings Forecast:** Forecast normal operation with a per-pump Mamba model and report baseline cost, optimised cost and estimated saving at the same prices. Flag results as `forecast`, `experimental` (HP 2 or R² ≤ 0) or `unavailable`.
 - **Advisory & Automatic Modes:** Publish plans for human/EMS approval, or let the actuator send commands to the Daikin heat pump through the TE-12 gateway API. The actuator is dry-run by default, sends only changes, verifies every command by read-back, and never actuates HP 2 or experimental plans unless explicitly allowed.
-- **Fail-safe Operation:** Return 503 instead of a stale or partial plan. If a unit was last switched OFF and no valid plan is available, switch it back ON. Apply a daily command budget and back off after unverified commands.
-- **Offline Analysis:** Day-ahead setpoint planner, and a chronological season replay comparing the weather-compensation curve with binary dispatch.
+- **Fail-safe Operation:** Return 503 instead of a stale or partial plan. Only in live mode, attempt to restore ON after a confirmed or uncertain OFF if the plan becomes unavailable. Apply a daily command budget and back off after unverified commands.
+- **Offline Analysis:** Day-ahead setpoint planner, and a chronological season replay comparing per-pump Mamba forecasts (default) or the weather-compensation curve with binary dispatch.
 - **Calibration & Validation:** Scripts to fit the dispatch model (2R2C and electrical), train the per-pump baselines, run Bayesian calibration and replay historical days against published prices.
 - **KPI & Compliance Reporting:** Expected € saving, energy, compressor starts, cold and hot hours, reserve shortfall, solver status and optimality gap, and an audit log of every actuator decision.
 
@@ -39,7 +41,7 @@ The system runs as two containers sharing one data volume: the **API** (FastAPI)
 - **Reliability and Availability:**
 - The worker retries unavailable pumps every **15 s** for the first 90 s of a quarter-hour, then every 2 min; plans are written atomically and expire at `valid_until`.
 - The worker container reports healthy while a plan file was updated within the last 20 minutes; both containers restart automatically.
-- Fallbacks: an expired or missing plan is never reused (503); the actuator restores an OFF unit; baseline control is the unit's own control.
+- Fallbacks: an expired or missing plan is never reused (503); physical recovery is disabled in this deployment, and baseline control is the unit's own control.
 - **Security (authentication, authorisation, data encryption, data privacy):**
 - **Authentication:** `X-MPC-Key` header for the live MPC and actuator endpoints (constant-time comparison; key from `MPC_API_KEY` or a generated file with mode 0600). The pilot API uses HTTP Basic authentication.
 - **Authorisation:** One shared key. The original day-ahead routes have no authentication and CORS is open, so the service must run on a trusted network or behind an authenticated TLS gateway.
@@ -51,6 +53,21 @@ The system runs as two containers sharing one data volume: the **API** (FastAPI)
 #### **API Endpoints**
 
 Interactive documentation with the full description of every endpoint is served at `/docs` (Swagger UI). The live MPC, actuator and season-replay endpoints are specified below. Supporting endpoints: `GET /` and `GET /health` (service and dependency health), `POST /prices` (ZENITH price predictions for a day), `POST /forecasts/weather` (outdoor temperature, Open-Meteo), `POST /forecasts/power` (day-ahead Mamba power forecast), `POST /optimize` (original day-ahead setpoint planner, `?format=csv` for a table), `POST /model/load` (reload models).
+
+### Detailed and grouped schedules for manual use
+
+Use **GET `/optimize/schedule`** for HP 2, 3 and 4 together, or **GET `/optimize/schedule/{heatpump_id}`** for one pump. Both require the private `X-MPC-Key` header and default to the cached HEnEx plan. They provide advice only. No settings are applied automatically.
+
+For an experimental room-aware calculation use `GET /optimize/schedule?controller=rooms` or append the same query to a single-pump URL. It reports probe ages, missing rooms, predicted extremes, adaptive margins and inferred compressor activity. The worker retains the current controller. In the [16-day rolling comparison](hp_forecast_production/README.md#rolling-comparison-116-december-2026), simulated cost increased from €139.85 to €143.71 and HP 3 overheated more often. Netatmo readings were roughly hourly. Live safeguards permitted advice at 2,259 of 4,608 historical decisions. No pump settings were changed.
+
+Each pump returns `intervals` for every remaining quarter-hour and `periods` for grouped actions. The detailed view includes ON/OFF, supply-water temperature, predicted indoor temperature at interval end, outdoor temperature, HEnEx price, electrical power, energy, cost and a plain-language reason. The `analysis` object shows comfort and reserve diagnostics and the projected effect of leaving heating OFF.
+
+The [cooling validation](hp_forecast_production/README.md#cooling-check-for-the-1315-athens-schedule-17-december-2026) found limited evidence for extended OFF periods. HP 3 had one historical case below the 19 °C lower limit despite a warmer prediction. Check individual rooms and refresh the advice every quarter-hour. Predicted savings require pilot verification.
+
+The user sees periods such as **18:00–19:00 · ON · 35 °C** and **19:00–20:30 · OFF**.
+The temperature is the recommended supply-water temperature from the heating curve. A change in that value starts a new ON period. OFF has no temperature. Confirm which settings the pilot controller exposes before applying a recommendation manually.
+
+Read `periods[].label` for display, `start` and `end` for local timestamps and `valid_until` for the next refresh. The schedule covers the current quarter-hour through Athens midnight and can change every 15 minutes. The combined response lists usable pumps under `schedules` and missing pumps under `unavailable`. If none are available, the API returns 503. Check the latest worker reason and the Netatmo history. The service flags limited interpolation for building mass estimation in `warnings` and restricts those plans to manual advice. See the [request examples and response fields](hp_forecast_production/README.md#read-a-schedule-for-manual-use).
 
 <div class="joplin-table-wrapper"><table><tbody><tr><th><p><strong>Endpoint 1&nbsp;</strong></p></th><th><p><strong>Get Live MPC Advice</strong></p></th></tr><tr><td><p><strong>Url</strong></p></td><td><p>/optimize/dispatch/{heatpump_id}</p></td></tr><tr><td><p><strong>Method</strong></p></td><td><p>GET</p></td></tr><tr><td><p><strong>Description</strong></p></td><td><p>Returns the latest unexpired plan computed by the worker at the last quarter-hour boundary: ON/OFF schedule from now to midnight at HEnEx prices, with the forecast cost against normal operation. With <code>zenith=true</code> the plan is computed on demand with ZENITH price predictions and the cached plan is left untouched. Advisory only.</p></td></tr><tr><td><p><strong>Headers</strong></p></td><td><ul><li>X-MPC-Key: &lt;private key&gt;</li></ul></td></tr><tr><td><p><strong>Request Parameters</strong></p></td><td><ul><li>heatpump_id (path, required): 2, 3 or 4</li><li>zenith (query, optional, default false): recalculate now with ZENITH prices</li></ul></td></tr><tr><td><p><strong>Request</strong><br><strong>Example</strong></p></td><td><pre>GET /optimize/dispatch/3
 X-MPC-Key: &lt;key&gt;</pre></td></tr><tr><td><p><strong>Response Parameters</strong></p></td><td><ul><li>next_action (object): on (bool), supply_c (°C, null when OFF). The only part to act on now</li><li>valid_until, requested_at (ISO-8601), indoor_observed_at</li><li>timestamps, compressor_on, supply_c, power_kw, air_c, mass_c, price_eur_per_kwh, outdoor_c, baseline_power_kw (arrays per interval; air_c and mass_c are temperatures at the end of each interval)</li><li>initial (object): air, mass, on, elapsed; starts_used, starts</li><li>summary (object): baseline, baseline_cost_eur, optimized_cost_eur, baseline_energy_kwh, optimized_energy_kwh, estimated_savings_eur, estimated_savings_pct, status (forecast | experimental | unavailable), baseline_validation (n, mae_kw, bias_kw, r2, holdout_start, weather)</li><li>cost_eur, energy_kwh, target_mean_c, shortfall_kwh_th, cold_hours, hot_hours, end_state, solver_status, mip_gap, reserve_enabled</li><li>price_source (HEnEx MCP | ZENITH), warnings (array), advisory_only (true)</li></ul></td></tr><tr><td><p><strong>Response</strong><br><strong>Example</strong></p></td><td><pre>{
@@ -107,7 +124,7 @@ X-MPC-Key: &lt;key&gt;</pre></td></tr><tr><td><p><strong>Response Parameters</st
   "warnings": ["Advisory only. OFF requires separate compressor control."]
 }</pre></td></tr><tr><td><p><strong>Error Handling</strong></p></td><td><ul><li>401 Unauthorized (live mode): {"detail": "Valid X-MPC-Key required"}</li><li>422 Unprocessable Entity: invalid body (unknown field, wrong array length, heatpump_id outside 2-4)</li><li>400 Bad Request (simulation): invalid horizon or non-finite inputs</li><li>503 Service Unavailable: missing meter, weather, price or indoor data; feedback not timezone-aware or current; solver failure</li></ul></td></tr></tbody></table></div>
 
-<div class="joplin-table-wrapper"><table><tbody><tr><th><p><strong>Endpoint 3</strong></p></th><th><p><strong>Apply Advice to a Heat Pump (Actuator)</strong></p></th></tr><tr><td><p><strong>Url</strong></p></td><td><p>/actuator/{heatpump_id}/run</p></td></tr><tr><td><p><strong>Method</strong></p></td><td><p>POST</p></td></tr><tr><td><p><strong>Description</strong></p></td><td><p>Takes the cached advice and computes the Daikin commands that move the unit from its last known state to the advised state, sending only changes: ON sets the leaving-water setpoint (<code>POST /gateway/{gw}/temp/{supply_c}/mode/heating</code>) then switches on (<code>/status/on</code>); OFF uses <code>/status/off</code>. <strong>Dry-run by default.</strong> Commands are sent only if the service runs with <code>ACTUATOR_MODE=live</code> and the request sets <code>dry_run=false</code>. Every live command is read back from <code>/gateway/{gw}/setup/status/</code> and verified. Nothing is sent for a missing or expired plan, or for HP 2 / experimental plans unless <code>ACTUATOR_ALLOW_EXPERIMENTAL=true</code>. A unit last switched OFF is switched back ON if no valid plan exists (failsafe). A daily call budget applies.</p></td></tr><tr><td><p><strong>Headers</strong></p></td><td><ul><li>X-MPC-Key: &lt;private key&gt;</li></ul></td></tr><tr><td><p><strong>Request Parameters</strong></p></td><td><ul><li>heatpump_id (path, required): 2, 3 or 4</li><li>dry_run (query, optional, default true)</li></ul></td></tr><tr><td><p><strong>Request</strong><br><strong>Example</strong></p></td><td><pre>POST /actuator/3/run?dry_run=true
+<div class="joplin-table-wrapper"><table><tbody><tr><th><p><strong>Endpoint 3</strong></p></th><th><p><strong>Apply Advice to a Heat Pump (Actuator)</strong></p></th></tr><tr><td><p><strong>Url</strong></p></td><td><p>/actuator/{heatpump_id}/run</p></td></tr><tr><td><p><strong>Method</strong></p></td><td><p>POST</p></td></tr><tr><td><p><strong>Description</strong></p></td><td><p>Takes the cached advice and computes the Daikin commands that move the unit from its last known state to the advised state, sending only changes: ON sets the leaving-water setpoint (<code>POST /gateway/{gw}/temp/{supply_c}/mode/heating</code>) then switches on (<code>/status/on</code>); OFF uses <code>/status/off</code>. <strong>Dry-run by default.</strong> Commands are sent only if the service runs with <code>ACTUATOR_MODE=live</code> and the request sets <code>dry_run=false</code>. Each live command sequence is checked from <code>/gateway/{gw}/setup/status/</code> and verified. Nothing is sent for a missing or expired plan, or for HP 2 / experimental plans unless <code>ACTUATOR_ALLOW_EXPERIMENTAL=true</code>. A unit last switched OFF may receive a recovery ON request in live mode if no valid plan exists (failsafe). A daily call budget applies.</p></td></tr><tr><td><p><strong>Headers</strong></p></td><td><ul><li>X-MPC-Key: &lt;private key&gt;</li></ul></td></tr><tr><td><p><strong>Request Parameters</strong></p></td><td><ul><li>heatpump_id (path, required): 2, 3 or 4</li><li>dry_run (query, optional, default true)</li></ul></td></tr><tr><td><p><strong>Request</strong><br><strong>Example</strong></p></td><td><pre>POST /actuator/3/run?dry_run=true
 X-MPC-Key: &lt;key&gt;</pre></td></tr><tr><td><p><strong>Response Parameters</strong></p></td><td><ul><li>heatpump_id, mode (dry_run | live), at (ISO-8601)</li><li>decision: send | noop | blocked | failsafe | unverified | error</li><li>reason (string or null)</li><li>calls (array): command, request, sent (bool), http_status</li><li>verified (bool or null), gateway (masked)</li></ul></td></tr><tr><td><p><strong>Response</strong><br><strong>Example</strong></p></td><td><pre>{
   "heatpump_id": 3,
   "mode": "dry_run",
@@ -125,7 +142,7 @@ X-MPC-Key: &lt;key&gt;</pre></td></tr><tr><td><p><strong>Response Parameters</st
 
 <div class="joplin-table-wrapper"><table><tbody><tr><th><p><strong>Endpoint 4</strong></p></th><th><p><strong>Actuator Status</strong></p></th></tr><tr><td><p><strong>Url</strong></p></td><td><p>/actuator/{heatpump_id}/status</p></td></tr><tr><td><p><strong>Method</strong></p></td><td><p>GET</p></td></tr><tr><td><p><strong>Description</strong></p></td><td><p>Shows the configured actuator mode, the daily call budget, whether experimental plans may be actuated, and the last state the actuator believes it sent (separately for dry-run and live). Reads local state only; no call to the pilot or Daikin API.</p></td></tr><tr><td><p><strong>Headers</strong></p></td><td><ul><li>X-MPC-Key: &lt;private key&gt;</li></ul></td></tr><tr><td><p><strong>Request Parameters</strong></p></td><td><ul><li>heatpump_id (path, required): 2, 3 or 4</li></ul></td></tr><tr><td><p><strong>Response Parameters</strong></p></td><td><ul><li>heatpump_id, configured_mode (off | dry_run | live), max_calls_per_day, allow_experimental</li><li>last_dry_run, last_live (objects or null): on, supply_c, at, day, calls, retry_after</li></ul></td></tr><tr><td><p><strong>Response</strong><br><strong>Example</strong></p></td><td><pre>{
   "heatpump_id": 3,
-  "configured_mode": "dry_run",
+  "configured_mode": "off",
   "max_calls_per_day": 120,
   "allow_experimental": false,
   "last_dry_run": {"on": false, "supply_c": null,
@@ -134,7 +151,7 @@ X-MPC-Key: &lt;key&gt;</pre></td></tr><tr><td><p><strong>Response Parameters</st
   "last_live": null
 }</pre></td></tr><tr><td><p><strong>Error Handling</strong></p></td><td><ul><li>401 Unauthorized</li><li>400 Bad Request (heat pump outside 2-4)</li></ul></td></tr></tbody></table></div>
 
-<div class="joplin-table-wrapper"><table><tbody><tr><th><p><strong>Endpoint 5</strong></p></th><th><p><strong>Season Replay (simulate historical days)</strong></p></th></tr><tr><td><p><strong>Url</strong></p></td><td><p>/optimize/winter-season</p></td></tr><tr><td><p><strong>Method</strong></p></td><td><p>POST</p></td></tr><tr><td><p><strong>Description</strong></p></td><td><p>Chronological replay of consecutive heating-season days (Oct-Apr) for HP 2, 3 and 4. Compares the weather-compensation heating curve with binary ON/OFF dispatch and end-of-day heat reserve; each policy carries its own state from day to day. Prices are HEnEx MCP, or ZENITH predictions with <code>zenith=true</code>. Days without real prices or weather are skipped and listed, never invented. A model comparison, not measured savings.</p></td></tr><tr><td><p><strong>Headers</strong></p></td><td><ul><li>Content-Type: application/json</li></ul></td></tr><tr><td><p><strong>Request Parameters</strong></p></td><td><ul><li>start_date, end_date (YYYY-MM-DD, optional): default the last 30 days up to today; at most 62 heating days</li><li>heatpump_ids (array of 2 | 3 | 4, optional): default all</li><li>tin_initial (°C, optional, default 21): initial air and fabric temperature</li><li>zenith (bool, optional, default false)</li><li>include_daily (bool, optional): per-day table</li><li>comfort_min_c, comfort_max_c: accepted only if equal to the configured band</li></ul></td></tr><tr><td><p><strong>Request</strong><br><strong>Example</strong></p></td><td><pre>{
+<div class="joplin-table-wrapper"><table><tbody><tr><th><p><strong>Endpoint 5</strong></p></th><th><p><strong>Season Replay (simulate historical days)</strong></p></th></tr><tr><td><p><strong>Url</strong></p></td><td><p>/optimize/winter-season</p></td></tr><tr><td><p><strong>Method</strong></p></td><td><p>POST</p></td></tr><tr><td><p><strong>Description</strong></p></td><td><p>Chronological replay of consecutive heating-season days (Oct-Apr) for HP 2, 3 and 4. Compares a daily Mamba power forecast or the heating curve with binary ON/OFF dispatch and end-of-day heat reserve. Both carry separate 2R2C states. Mamba requires 16 completed meter intervals and uses up to 72 hours of preceding readings. Missing Mamba inputs exclude that pump-day from both totals. Prices are HEnEx MCP, or ZENITH predictions with <code>zenith=true</code>. Days without real prices or weather are skipped and listed, never invented. A model comparison, not measured savings.</p></td></tr><tr><td><p><strong>Headers</strong></p></td><td><ul><li>Content-Type: application/json</li></ul></td></tr><tr><td><p><strong>Request Parameters</strong></p></td><td><ul><li>start_date, end_date (YYYY-MM-DD, optional): default the last 30 completed days through yesterday; at most 62 heating days</li><li>heatpump_ids (array of 2 | 3 | 4, optional): default all</li><li>tin_initial (°C, optional, default 21): initial air and fabric temperature</li><li>baseline (optional): mamba (default) or heating_curve</li><li>zenith (bool, optional, default false)</li><li>include_daily (bool, optional): per-day table</li><li>comfort_min_c, comfort_max_c: accepted only if equal to the configured band</li></ul></td></tr><tr><td><p><strong>Request</strong><br><strong>Example</strong></p></td><td><pre>{
   "start_date": "2026-12-01",
   "end_date": "2026-12-04",
   "heatpump_ids": [2, 3, 4],
@@ -145,12 +162,12 @@ X-MPC-Key: &lt;key&gt;</pre></td></tr><tr><td><p><strong>Response Parameters</st
              "failed_days": {}},
   "buildings": {"heatpump_ids": [2, 3, 4],
     "details": [
-      {"heatpump_id": 2, "savings_pct": 0.8, "compressor_starts": 10},
-      {"heatpump_id": 3, "savings_pct": -5.9, "compressor_starts": 6},
-      {"heatpump_id": 4, "savings_pct": 38.1, "compressor_starts": 9}]},
-  "cost_totals": {"baseline_total_eur": 42.18, "optimized_total_eur": 32.28,
-                  "total_savings_eur": 9.9, "savings_pct": 23.5},
-  "metadata": {"price_source": "HEnEx Mainland Greece MCP",
+      {"heatpump_id": 2, "savings_pct": -20.7, "compressor_starts": 13},
+      {"heatpump_id": 3, "savings_pct": 2.6, "compressor_starts": 7},
+      {"heatpump_id": 4, "savings_pct": 18.0, "compressor_starts": 12}]},
+  "cost_totals": {"baseline_total_eur": 35.92, "optimized_total_eur": 32.74,
+                  "total_savings_eur": 3.18, "savings_pct": 8.9},
+  "metadata": {"baseline": "mamba", "price_source": "HEnEx Mainland Greece MCP",
                "warnings": ["Model comparison, not measured savings: ..."]}
 }</pre></td></tr><tr><td><p><strong>Error Handling</strong></p></td><td><ul><li>400 Bad Request: start not before end, no heating-season days, more than 62 days, unsupported comfort band</li><li>422 Unprocessable Entity: unknown field (for example the removed power_mode) or heat pump outside 2-4</li><li>503 Service Unavailable: no day could be analysed because prices or weather are unavailable (ZENITH history is only available for part of the year)</li></ul></td></tr></tbody></table></div>
 
@@ -212,21 +229,28 @@ This section summarises the outcomes of the data-driven experimentation conducte
 **Pilot data & models:**
 
 - Three Greek-pilot pumps are covered: HP 2 (building 3), HP 3 (building 6), HP 4 (building 7), each with a dedicated Shelly meter, Netatmo room temperature and its own fitted dispatch model (2R2C thermal model and electrical model).
-- Live MPC runs every quarter-hour for all three pumps with HEnEx or ZENITH prices. The service, worker and actuator are implemented and covered by 109 offline tests.
+- Live MPC runs every quarter-hour for all three pumps with HEnEx or ZENITH prices. The service, worker and actuator are implemented and covered by 150 offline tests.
 - Metering audit: in building 3 both meters changed sign around 29 April 2026; HP 2 therefore uses meter magnitude after that date and is flagged `experimental`. Building 7's meter stopped reporting negative values on 13 February 2026.
 
-**Baseline forecast validation (held-out, observed outdoor temperature as proxy for forecast weather):**
+**Independent historical validation (1–16 December 2026)**
+
+The seasonal response includes `validation.three_way` and `validation.by_heatpump`.
+Across 4,608 matched quarter-hours, Shelly recorded 624.50 kWh (€176.25 at HEnEx prices).
+Mamba forecast 632.23 kWh (€175.34). Dispatch simulated 637.05 kWh (€155.17).
+The estimate against the meter is 12.0% lower cost and 2.0% higher energy.
+
+**December 1–16 retrospective comparison (weather proxy, period used to select candidates):**
 
 | Pump | Power MAE | R² | Status |
 | --- | --- | --- | --- |
-| HP 2 | 149 W | -0.076 | experimental |
-| HP 3 | 63 W | 0.423 | forecast |
-| HP 4 | 457 W | 0.183 | forecast |
+| HP 2 | 62 W | -0.026 | experimental |
+| HP 3 | 52 W | -0.180 | experimental |
+| HP 4 | 704 W | 0.169 | forecast |
 
-**Results (offline replay, stateful, published HEnEx prices, binary dispatch with reserve against the heating curve):**
+**Results (offline replay, stateful, published HEnEx prices, binary dispatch with reserve):**
 
-- Replay of 44 (HP 2), 69 (HP 3) and 68 (HP 4) days between March and December 2026: model-estimated wholesale cost lower by **22.0 %**, **17.3 %** and **36.2 %** respectively, with energy also lower. Comfort and reserve are evaluated on the same fitted models.
-- Season replay endpoint, 1-4 December 2026, all pumps: baseline 42.18 € against 32.28 € optimised (23.5 %). HP 3 was 5.9 % more expensive in that window, so savings are not uniform across pumps or days.
+- Earlier calibration, heating-curve reference, replay of 44 (HP 2), 69 (HP 3) and 68 (HP 4) days between March and December 2026: model-estimated wholesale cost lower by **22.0 %**, **17.3 %** and **36.2 %** respectively, with energy also lower. Comfort and reserve are evaluated on the same fitted models.
+- On 1–4 December 2026 the curve estimated €42.88, Mamba €35.92 and dispatch €32.74. Measured load cost €38.07. HP 2 dispatch exceeded its Mamba baseline by 20.7%.
 - Live example (HP 3, 16 December 2026, 21:45): remaining-day forecast cost 0.12 € against 0.31 € for normal operation; the plan switches the compressor OFF for the rest of the day while keeping the room at 20-21.5 °C and meeting the heat reserve.
 
 **Actuation:**

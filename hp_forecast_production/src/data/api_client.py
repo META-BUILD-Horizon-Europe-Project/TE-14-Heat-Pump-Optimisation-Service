@@ -125,10 +125,12 @@ class APIClient:
         return sorted(dev for dev, b in mapping.items() if b == building_id)
 
     # ------------------------------------------------------------- sensor data
-    def fetch_netatmo(self, building_id: int, start, end) -> pd.DataFrame:
+    def fetch_netatmo(self, building_id: int, start, end, *, include_rooms=False) -> pd.DataFrame:
         """Indoor climate (temperature, humidity, co2); devices of one building averaged."""
         frames = []
-        for dev in self.devices_for_building("netatmo", building_id):
+        devices = self.devices_for_building("netatmo", building_id)
+        rooms = []
+        for dev in devices:
             data = self.get_json(
                 f"/netatmomodel/{dev}/data/",
                 {"start_timestamp": _iso(start), "end_timestamp": _iso(end)},
@@ -137,7 +139,17 @@ class APIClient:
                 df = pd.DataFrame.from_dict(data, orient="index")
                 df.index = pd.to_datetime(df.index, errors="coerce")
                 frames.append(df)
-        return self._combine_mean(frames, ["temperature", "humidity", "co2"])
+                if include_rooms and "temperature" in df:
+                    room = pd.to_numeric(df.temperature, errors="coerce")
+                    room.index = pd.to_datetime(room.index, utc=True)
+                    rooms.append(room.sort_index())
+                    continue
+            if include_rooms:
+                rooms.append(pd.Series(dtype=float, index=pd.DatetimeIndex([], tz="UTC")))
+        result = self._combine_mean(frames, ["temperature", "humidity", "co2"])
+        if include_rooms:
+            result.attrs["rooms"] = rooms
+        return result
 
     def fetch_sensory(self, heatpump_id: int, start, end) -> pd.DataFrame:
         """HP controller data: supply-water setpoint and outside temperature."""

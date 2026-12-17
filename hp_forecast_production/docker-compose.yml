@@ -5,6 +5,9 @@ services:
     container_name: hp_forecast_api
     ports:
       - "8000:8000"
+    environment:
+      ACTUATOR_MODE: "off"
+      ACTUATOR_ALLOW_EXPERIMENTAL: "false"
     env_file:
       - .env
     volumes:
@@ -22,6 +25,9 @@ services:
       timeout: 5s
       start_period: 90s
       retries: 3
+    environment:
+      ACTUATOR_MODE: "off"
+      ACTUATOR_ALLOW_EXPERIMENTAL: "false"
     env_file:
       - .env
     volumes:

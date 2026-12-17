@@ -18,24 +18,19 @@ from pydantic import BaseModel, Field
 
 from ..config import settings
 from .. import actuator, mpc
+from ..advisory_schedule import PUMPS, read_schedules
 from ..optimization.setpoint import SetpointModel
 from ..optimization.dispatch import State, load_site, schedule
 from ..service import DataUnavailable, HPService, InputError
 from ..utils.logger import get_logger, setup_logging
 from . import metrics
 
-# Pilot API Configuration from the notebook
-BASE_URL = "http://metabuild.epu.ntua.gr:8001"
-#credentials for DAM predictions
-AUTH_USER = "zenith"
-AUTH_PASS = "eMhZ20tk99"
-
-VERSION = "1.3.0"
+VERSION = "1.9.0"
 
 setup_logging(settings.log_level, settings.log_file)
 logger = get_logger(__name__)
 
-service = HPService(AUTH_USER, AUTH_PASS)
+service = HPService(settings.zenith_username, settings.zenith_password)
 
 
 @asynccontextmanager
@@ -107,7 +102,7 @@ async def input_error_handler(_: Request, exc: InputError):
 @app.exception_handler(DataUnavailable)
 async def data_unavailable_handler(_: Request, exc: DataUnavailable):
     metrics.api_errors_total.labels(endpoint="-", error_type="data_unavailable").inc()
-    return JSONResponse(status_code=503, content={"detail": str(exc)})
+    return JSONResponse(status_code=503, content={"detail": str(exc), **exc.context})
 
 
 @app.exception_handler(Exception)
@@ -163,12 +158,13 @@ class OptimizeRequest(PowerForecastRequest):
 
 
 class WinterAnalysisRequest(BaseModel):
+    baseline: Literal["mamba", "heating_curve"] = "mamba"
     """Request model for the heating-season replay with binary ON/OFF dispatch."""
     model_config = {"extra": "forbid"}
     start_date: Optional[str] = Field(None, example="2026-12-01", pattern=DATE_PATTERN,
                                       description="Start date (YYYY-MM-DD). Defaults to 29 days before end_date.")
     end_date: Optional[str] = Field(None, example="2026-12-07", pattern=DATE_PATTERN,
-                                    description="End date (YYYY-MM-DD). Defaults to today (Europe/Athens).")
+                                    description="End date (YYYY-MM-DD). Defaults to yesterday (Europe/Athens).")
     heatpump_ids: Optional[List[Literal[2, 3, 4]]] = Field(
         default=None, example=[3], description="Heat pump IDs to analyze (default: 2, 3 and 4).")
     tin_initial: Optional[float] = Field(default=None, ge=5, le=40, examples=[21.0], description="Initial indoor temperature (degC)")
@@ -191,7 +187,8 @@ async def root():
         "description": "Mamba-based forecasting and optimization for heat pump power consumption",
         "docs": "/docs",
         "endpoints": ["/health", "/prices", "/forecasts/weather", "/forecasts/power", "/optimize",
-                      "/optimize/winter-season", "/optimize/dispatch", "/actuator/{heatpump_id}/run", "/model/load"],
+                      "/optimize/winter-season", "/optimize/dispatch", "/optimize/schedule",
+                      "/optimize/schedule/{heatpump_id}", "/actuator/{heatpump_id}/run", "/model/load"],
     }
 
 
@@ -375,6 +372,51 @@ LIVE_FIELDS = (
 )
 
 
+SCHEDULE_DESCRIPTION = (
+    "Advisory only. Reads the latest HEnEx MPC plan without sending commands. "
+    "Use controller=rooms for an experimental read-only recalculation with room limits, uncertainty "
+    "margins and two-threshold activity inference. The current controller reads the worker cache. "
+    "Read intervals for each 15-minute action, supply_c, indoor_end_c, outdoor_c, price_eur_per_kwh, "
+    "power_kw, energy_kwh, cost_eur and reason. Analysis compares the plan to leaving heating off. "
+    "Periods group identical consecutive actions and supply temperatures with a readable label. "
+    "ON temperatures are recommended supply water temperatures from the heating curve. OFF has no temperature. "
+    "The first period includes the current quarter-hour. Refresh at valid_until even if that period continues. "
+    "Later periods through Athens midnight may change. Requires X-MPC-Key."
+)
+
+
+def _schedule_view(token, hp=None, controller="current"):
+    _authorize_mpc(token)
+    if hp is not None and hp not in PUMPS:
+        raise InputError("Expected heat pump 2, 3 or 4")
+    try:
+        schedules, unavailable = read_schedules(PUMPS if hp is None else (hp,), controller=controller)
+    except mpc.Unavailable as exc:
+        raise DataUnavailable(str(exc)) from exc
+    if not schedules:
+        reason = unavailable[0]["reason"] if hp is not None else "No current schedules"
+        raise DataUnavailable(reason, advisory_only=True, unavailable=unavailable)
+    result = schedules[0] if hp is not None else dict(
+        advisory_only=True, schedules=schedules, unavailable=unavailable)
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/optimize/schedule", tags=["Optimization"], responses=LIVE_RESPONSES,
+         summary="Read grouped schedules for HP 2, 3 and 4",
+         description=SCHEDULE_DESCRIPTION + " Returns schedules and unavailable lists. HTTP 503 if none are current.")
+def all_schedules(controller: Literal["current", "rooms"] = "current",
+                  x_mpc_key: Optional[str] = Header(None, alias="X-MPC-Key")):
+    return _schedule_view(x_mpc_key, controller=controller)
+
+
+@app.get("/optimize/schedule/{heatpump_id}", tags=["Optimization"], responses=LIVE_RESPONSES,
+         summary="Read one heat pump's grouped ON/OFF schedule", description=SCHEDULE_DESCRIPTION)
+def pump_schedule(heatpump_id: int = Path(description="2, 3 or 4", examples=[3]),
+                  controller: Literal["current", "rooms"] = "current",
+                  x_mpc_key: Optional[str] = Header(None, alias="X-MPC-Key")):
+    return _schedule_view(x_mpc_key, heatpump_id, controller)
+
+
 @app.get("/optimize/dispatch/{heatpump_id}", tags=["Optimization"], responses=LIVE_RESPONSES,
          summary="Read the live MPC advice for one heat pump",
          description="Returns the latest unexpired plan that the background worker computed at the last quarter-hour "
@@ -478,15 +520,17 @@ def run_winter_optimization(req: OptimizeRequest):
 
 @app.post("/optimize/winter-season", tags=["Optimization"], summary="Replay a heating season with binary dispatch",
           description="Chronological replay of every heating-season day in a period (default: the last 30 days, "
-                      "at most 62 heating days) for HP 2, 3 and 4. Compares the weather-compensation curve with binary "
+                      "at most 62 heating days) for HP 2, 3 and 4. Compares per-pump Mamba (default) or heating_curve with binary "
                       "ON/OFF dispatch and an end-of-day heat reserve, and aggregates cost, energy, comfort and starts "
                       "per building. Prices are published HEnEx MCP, or ZENITH predictions with zenith=true. Uses real "
                       "prices and weather only: days without them are reported under 'failed_days', never invented. "
-                      "A model comparison, not measured savings.")
+                      "See validation.three_way for measured Shelly, Mamba and optimised costs at HEnEx prices, "
+                      "validation.by_heatpump for period errors and Netatmo comfort. Current and future dates "
+                      "are pending. An entirely pending range has no totals.")
 def analyze_winter_season(req: WinterAnalysisRequest):
     out = service.winter_season(
         req.start_date, req.end_date, req.heatpump_ids, req.tin_initial,
-        req.comfort_min_c, req.comfort_max_c, req.include_daily, req.zenith)
+        req.comfort_min_c, req.comfort_max_c, req.include_daily, req.zenith, baseline=req.baseline)
     metrics.optimization_requests_total.labels(status="success").inc()
     return out
 

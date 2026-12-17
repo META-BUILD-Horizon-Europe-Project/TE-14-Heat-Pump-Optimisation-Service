@@ -87,7 +87,7 @@ def carry(initial, commands, last):
     return State(float(last[0]), float(last[1]), on, elapsed)
 
 
-def schedule(site, initial, outdoor, price, reserve=True, *, starts_used=0, target_c=None, rolling=False):
+def schedule(site, initial, outdoor, price, reserve=True, *, starts_used=0, target_c=None, rolling=False, comfort_limits=None):
     """MILP with block commands, per-slot air constraints and a terminal stored-heat floor."""
     el, thermal = site
     weather, prices = np.asarray(outdoor, float), np.asarray(price, float)
@@ -153,12 +153,18 @@ def schedule(site, initial, outdoor, price, reserve=True, *, starts_used=0, targ
         for j in range(k+1, min(n, k+(minimum[False]+hold-1)//hold)):
             limit(prev-ones[k]+ones[j], 1-prior)
     limit(starts.sum(axis=0), budget)
+    low, high = (np.full(slots, settings.t_comfort_min), np.full(slots, settings.t_comfort_max))
+    if comfort_limits is not None:
+        low, high = map(np.asarray, comfort_limits)
+        if low.shape != (slots,) or high.shape != (slots,) or not np.isfinite([low,high]).all():
+            raise ValueError("Invalid room constraints")
+    # Shared slack minimises the worst excess when a single pump cannot satisfy both rooms.
     for k, row in enumerate(response):
         coeff = np.zeros(size)
         coeff[:n] = row
         slack = unit[2*n+k]
-        limit(coeff-slack, settings.t_comfort_max-base[k])
-        limit(-coeff-slack, base[k]-settings.t_comfort_min)
+        limit(coeff-slack, high[k]-base[k])
+        limit(-coeff-slack, base[k]-low[k])
 
     capacity = np.array([thermal.c_air, thermal.c_mass])
     midpoint = (settings.t_comfort_min+settings.t_comfort_max)/2

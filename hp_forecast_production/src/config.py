@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     api_base_url: str = Field(default="http://metabuild.epu.ntua.gr:8001")
     api_username: str = Field(default="")
     api_password: str = Field(default="")
+    zenith_username: str = ""
+    zenith_password: str = ""
     api_timeout_s: float = Field(default=30.0, gt=0)
     api_max_retries: int = Field(default=3, ge=0, le=10)
 
