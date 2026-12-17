@@ -239,14 +239,6 @@ Across 4,608 matched quarter-hours, Shelly recorded 624.50 kWh (€176.25 at HEn
 Mamba forecast 632.23 kWh (€175.34). Dispatch simulated 637.05 kWh (€155.17).
 The estimate against the meter is 12.0% lower cost and 2.0% higher energy.
 
-**December 1–16 retrospective comparison (weather proxy, period used to select candidates):**
-
-| Pump | Power MAE | R² | Status |
-| --- | --- | --- | --- |
-| HP 2 | 62 W | -0.026 | experimental |
-| HP 3 | 52 W | -0.180 | experimental |
-| HP 4 | 704 W | 0.169 | forecast |
-
 **Results (offline replay, stateful, published HEnEx prices, binary dispatch with reserve):**
 
 - Earlier calibration, heating-curve reference, replay of 44 (HP 2), 69 (HP 3) and 68 (HP 4) days between March and December 2026: model-estimated wholesale cost lower by **22.0 %**, **17.3 %** and **36.2 %** respectively, with energy also lower. Comfort and reserve are evaluated on the same fitted models.
